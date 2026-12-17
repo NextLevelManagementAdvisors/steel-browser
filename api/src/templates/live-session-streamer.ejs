@@ -130,6 +130,12 @@
             object-fit: contain;
           }
 
+          <% if (interactive) { %>
+          .canvas {
+            touch-action: pinch-zoom;
+          }
+          <% } %>
+
           /* On-screen keyboard support for touch devices. A canvas cannot take
              text focus, so a phone never raises its keyboard for it: this
              off-screen field holds focus instead and its input is forwarded. */
@@ -1036,6 +1042,11 @@
               canvas.removeEventListener('mousemove', canvas._mouseMoveHandler);
               canvas.removeEventListener('wheel', canvas._wheelHandler);
 
+              // A tab can reconnect or be activated again with a new socket.
+              canvas._touchListeners?.abort();
+              const touchListeners = new AbortController();
+              canvas._touchListeners = touchListeners;
+
               // Helper function for scaled coordinates
               function getScaledCoordinates(e, canvas, pageId) {
                   if (!tabs[pageId]) return { x: 0, y: 0 };
@@ -1166,12 +1177,7 @@
               // Attach the debounced handler to mousemove event
               canvas.addEventListener('mousemove', canvas._debouncedMouseMoveHandler);
 
-              // Wheel event
-              canvas._wheelHandler = (e) => {
-                  if (ws.readyState !== WebSocket.OPEN) return;
-
-                  const coords = getScaledCoordinates(e, canvas, pageId);
-
+              function sendWheel(coords, deltaX, deltaY, e) {
                   ws.send(JSON.stringify({
                       type: 'mouseEvent',
                       pageId: pageId,
@@ -1181,15 +1187,45 @@
                           y: coords.y,
                           button: 'none',
                           modifiers: (e.ctrlKey ? 2 : 0) | (e.shiftKey ? 8 : 0) | (e.altKey ? 1 : 0) | (e.metaKey ? 4 : 0),
-                          deltaX: e.deltaX,
-                          deltaY: e.deltaY
+                          deltaX,
+                          deltaY
                       }
                   }));
+              }
 
-                  // Prevent scrolling the page
+              canvas._wheelHandler = (e) => {
+                  if (ws.readyState !== WebSocket.OPEN) return;
+                  sendWheel(getScaledCoordinates(e, canvas, pageId), e.deltaX, e.deltaY, e);
                   e.preventDefault();
               };
               canvas.addEventListener('wheel', canvas._wheelHandler);
+
+              let previousTouch = null;
+              let dragging = false;
+              const touchOptions = { signal: touchListeners.signal };
+              canvas.addEventListener('touchstart', (e) => {
+                  previousTouch = e.touches.length === 1 ? e.touches[0] : null;
+                  dragging = false;
+              }, touchOptions);
+
+              canvas.addEventListener('touchmove', (e) => {
+                  if (!previousTouch || e.touches.length !== 1 || ws.readyState !== WebSocket.OPEN) return;
+                  const touch = e.touches[0];
+                  // Allow normal taps. Once dragging, send even small movements.
+                  if (!dragging && Math.hypot(touch.clientX - previousTouch.clientX, touch.clientY - previousTouch.clientY) < 6) return;
+                  dragging = true;
+                  e.preventDefault();
+                  const previous = getScaledCoordinates(previousTouch, canvas, pageId);
+                  const current = getScaledCoordinates(touch, canvas, pageId);
+                  sendWheel(current, previous.x - current.x, previous.y - current.y, e);
+                  previousTouch = touch;
+              }, { ...touchOptions, passive: false });
+
+              function endTouch() {
+                  previousTouch = null;
+              }
+              canvas.addEventListener('touchend', endTouch, touchOptions);
+              canvas.addEventListener('touchcancel', endTouch, touchOptions);
 
               console.log(`Event listeners set up for canvas of tab ${pageId}`);
               return true;
